@@ -3,13 +3,11 @@
 from collections import defaultdict
 from functools import lru_cache
 import datetime as dt
-import gzip
-import hashlib
 import json
 from pathlib import Path
 import re
 
-from build_additions import stamp_time
+from build_additions import archive_reader, archive_timeline, stamp_time
 from refresh_tariffs import ROOT, normalized, read, write
 from pipeline_common import _item_id, stable_business_key
 
@@ -140,36 +138,28 @@ class Registry:
 
 def build_lifecycle(archive, root=ROOT):
     archive, root = Path(archive), Path(root)
-    objects, registries, tracked = {}, {}, {}
-    def load(path):
-        if not isinstance(path, str) or not re.fullmatch(r'objects/[0-9a-f]{2}/[0-9a-f]{64}\.json\.gz', path):
-            raise ValueError('Invalid archive object path')
-        if path not in objects:
-            payload = gzip.decompress((archive/path).read_bytes())
-            if hashlib.sha256(payload).hexdigest() != Path(path).name[:-8]:
-                raise ValueError('Corrupt archive object: '+path)
-            objects[path] = json.loads(payload)
-        return objects[path]
-    runs = [read(p) for p in archive.glob('runs/*/*.json')]
-    runs.sort(key=lambda r: (stamp_time(r['timestamp']), not r.get('baseline', False), r['id']))
-    for run in runs:
-        for s in run['sources']:
-            sid = s['id']
-            if not re.fullmatch(r'(mobile|telecom|unicom|gb):[a-z]+', sid):
-                raise ValueError('Invalid archive source ID')
-            baseline = run.get('baseline') or s.get('baseline') or s.get('status') == 'baseline'
-            if not s.get('snapshot') or (s.get('status') != 'updated' and sid in registries):
+    load = archive_reader(archive)
+    updated, timeline = archive_timeline(archive)
+    sources = {}
+    for sid, observations in sorted(timeline.items()):
+        registry = Registry()
+        for index, (run, source) in enumerate(observations):
+            if index and source.get('status') != 'updated':
                 continue
-            # Retained snapshots seed state only at their actual capture time.
-            stamp = s.get('snapshotTimestamp') or run['timestamp']
-            snapshot = load(s['snapshot'])
+            baseline = run.get('baseline') or source.get('baseline') or source.get('status') == 'baseline'
+            stamp = source.get('snapshotTimestamp') or run['timestamp']
+            snapshot = load(source['snapshot'])
             if not isinstance(snapshot.get('items'), list):
                 raise ValueError('Invalid archive snapshot')
-            registries.setdefault(sid, Registry()).observe(snapshot['items'], stamp, emit=not baseline and s.get('status') == 'updated')
-            tracked.setdefault(sid, stamp)
-    result = {'version': 1, 'timezone': 'Asia/Shanghai', 'updated': runs[-1]['timestamp'] if runs else '',
+            registry.observe(snapshot['items'], stamp, emit=not baseline and source.get('status') == 'updated')
+            if index == 0:
+                tracked_from = stamp
+        sources[sid] = {'trackedFrom': tracked_from, 'items': registry.current}
+        load.cache_clear()
+        print(f'Lifecycle index: {sid} ({len(observations)} snapshots)', flush=True)
+    result = {'version': 1, 'timezone': 'Asia/Shanghai', 'updated': updated,
         'definition': '只有历史官方停售或下线日期已过，之后恢复在售才算重新上线；接口缺项、首次上线和普通修改均不算。优先用新的官方上线日期，其次核对停售后的官方确认时间 firstConfirmTimeStr，最后单列监测确认日期。确认时间本身不是重新上架证明。',
-        'sources': {sid: {'trackedFrom': tracked[sid], 'items': registry.current} for sid, registry in sorted(registries.items())}}
+        'sources': sources}
     write(root/'data/lifecycle.json', result)
     return result
 

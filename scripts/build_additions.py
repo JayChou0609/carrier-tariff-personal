@@ -2,6 +2,7 @@
 """Publish first-added dates from complete archive snapshots, excluding baseline and edits."""
 import argparse
 from collections import defaultdict
+from functools import lru_cache
 import datetime as dt
 import gzip
 import hashlib
@@ -73,30 +74,42 @@ class SourceRegistry:
                 if len(dates) == 1 and None not in dates}
 
 
-def build_additions(archive, root=ROOT):
-    archive, root = Path(archive), Path(root)
-    objects = {}
-    def load_object(path):
+def archive_reader(archive):
+    # Keep only a few decoded snapshots/deltas live, irrespective of archive size.
+    @lru_cache(maxsize=4)
+    def load(path):
         if not isinstance(path, str) or not re.fullmatch(r'objects/[0-9a-f]{2}/[0-9a-f]{64}\.json\.gz', path):
             raise ValueError('Invalid archive object path')
-        if path not in objects:
-            payload = gzip.decompress((archive / path).read_bytes())
-            if hashlib.sha256(payload).hexdigest() != Path(path).name[:-8]:
-                raise ValueError('Corrupt archive object: ' + path)
-            objects[path] = json.loads(payload)
-        return objects[path]
+        payload = gzip.decompress((archive / path).read_bytes())
+        if hashlib.sha256(payload).hexdigest() != Path(path).name[:-8]:
+            raise ValueError('Corrupt archive object: ' + path)
+        return json.loads(payload)
+    return load
 
+
+def archive_timeline(archive):
     runs = [read(path) for path in archive.glob('runs/*/*.json')]
     runs.sort(key=lambda run: (stamp_time(run['timestamp']), not run.get('baseline', False), run['id']))
-    registries, starts = {}, {}
+    by_source = defaultdict(list)
     for run in runs:
-        day = beijing_date(run['timestamp'])
         for source in run['sources']:
             sid = source['id']
             if not re.fullmatch(r'(mobile|telecom|unicom|gb):[a-z]+', sid):
                 raise ValueError('Invalid archive source ID')
-            if not source.get('snapshot'):
-                continue
+            if source.get('snapshot'):
+                by_source[sid].append((run, source))
+    return (runs[-1]['timestamp'] if runs else ''), by_source
+
+
+def build_additions(archive, root=ROOT):
+    archive, root = Path(archive), Path(root)
+    load_object = archive_reader(archive)
+    updated, timeline = archive_timeline(archive)
+    sources = {}
+    for sid, observations in sorted(timeline.items()):
+        registry = SourceRegistry()
+        for run, source in observations:
+            day = beijing_date(run['timestamp'])
             snapshot = load_object(source['snapshot'])
             if not isinstance(snapshot.get('items'), list):
                 raise ValueError('Invalid archive snapshot')
@@ -104,12 +117,13 @@ def build_additions(archive, root=ROOT):
             if source.get('status') == 'updated' and not run.get('baseline') and not source.get('baseline') and source.get('changes'):
                 delta = load_object(source['changes'])
                 candidates = {fingerprint(item) for item in delta.get('added_items', [])}
-            registries.setdefault(sid, SourceRegistry()).observe(snapshot['items'], candidates, day)
-            starts.setdefault(sid, day)
-    sources = {sid: {'tracked_from': starts[sid], 'items': registry.export()}
-               for sid, registry in sorted(registries.items())}
+            registry.observe(snapshot['items'], candidates, day)
+        sources[sid] = {'tracked_from': beijing_date(observations[0][0]['timestamp']),
+                        'items': registry.export()}
+        load_object.cache_clear()
+        print(f'First-added index: {sid} ({len(observations)} snapshots)', flush=True)
     result = {'version': 1, 'timezone': 'Asia/Shanghai',
-              'updated': runs[-1]['timestamp'] if runs else '',
+              'updated': updated,
               'definition': '首次被本站完整归档确认为新增的日期；不是运营商上线日期。基线、修改和重复出现不计新增。',
               'sources': sources}
     write(root / 'data/additions.json', result)
